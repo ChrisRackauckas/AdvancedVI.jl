@@ -74,7 +74,7 @@ function init(
         estimate_repgradelbo_ad_forward, adtype, params, aux
     )
     # Preparation must not consume the draws of the first step.
-    isnothing(rng_start) || copy!(rng, rng_start)
+    isnothing(rng_start) || repgrad_rng_rewind!(rng, rng_start)
     return RepGradELBOState(ad_prob, obj_ad_prep)
 end
 
@@ -131,9 +131,19 @@ function estimate_objective(obj::RepGradELBO, q, prob; n_samples::Int=obj.n_samp
 end
 
 # Forward mode may evaluate the forward path several times per gradient, and every pass has
-# to draw the same samples. Returns the RNG state to rewind to, or `nothing` if not needed.
+# to draw the same samples. Returns the RNG state to rewind to, or `nothing` if not needed
+# or if the RNG cannot be rewound.
 function repgrad_rng_start(adtype, rng)
-    return ADTypes.mode(adtype) isa ADTypes.ForwardMode ? copy(rng) : nothing
+    ADTypes.mode(adtype) isa ADTypes.ForwardMode || return nothing
+    applicable(copy, rng) || return nothing
+    start = copy(rng)
+    can_rewind = applicable(copy!, rng, start) || applicable(copyto!, rng, start)
+    return can_rewind ? start : nothing
+end
+
+# Some RNG packages, such as `Random123`, define `copyto!` but not `copy!`.
+function repgrad_rng_rewind!(rng, start)
+    return applicable(copy!, rng, start) ? copy!(rng, start) : copyto!(rng, start)
 end
 
 """
@@ -159,7 +169,7 @@ function estimate_repgradelbo_ad_forward(params, aux)
     (; rng, obj, problem, adtype, restructure, q_stop) = aux
     q = restructure_ad_forward(adtype, restructure, params)
     rng_start = get(aux, :rng_start, nothing)
-    isnothing(rng_start) || copy!(rng, rng_start)
+    isnothing(rng_start) || repgrad_rng_rewind!(rng, rng_start)
     samples, entropy = reparam_with_entropy(rng, q, q_stop, obj.n_samples, obj.entropy)
     energy = estimate_energy_with_samples(problem, samples)
     elbo = energy + entropy

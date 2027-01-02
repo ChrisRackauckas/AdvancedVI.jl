@@ -91,3 +91,50 @@ end
         @test rand(copy(rng), UInt64) == rand(copy(reference_rng), UInt64)
     end
 end
+
+# RNGs that provide no `copy!`: one rewinds through `copyto!`, the other cannot be copied.
+struct RepGradCopytoRNG <: Random.AbstractRNG
+    rng::Xoshiro
+end
+struct RepGradUncopyableRNG <: Random.AbstractRNG
+    rng::Xoshiro
+end
+
+for T in (RepGradCopytoRNG, RepGradUncopyableRNG)
+    @eval begin
+        Random.rng_native_52(::$T) = UInt64
+        Random.rand(rng::$T, ::Random.SamplerType{UInt64}) = rand(rng.rng, UInt64)
+    end
+end
+Base.copy(rng::RepGradCopytoRNG) = RepGradCopytoRNG(copy(rng.rng))
+function Base.copyto!(dst::RepGradCopytoRNG, src::RepGradCopytoRNG)
+    copy!(dst.rng, src.rng)
+    return dst
+end
+
+@testset "RepGradELBO forward mode with $(T)" for (T, ad) in (
+    (
+        RepGradCopytoRNG,
+        AD_str == "Mooncake" ? AutoMooncakeForward() : AutoForwardDiff(; chunksize=1),
+    ),
+    # Without rewinding, the gradient is only consistent for a single forward pass, and
+    # preparation consumes draws, so the reference stream starts after `init`.
+    (RepGradUncopyableRNG, AutoForwardDiff(; chunksize=4)),
+)
+    q = MeanFieldGaussian(zeros(2), Diagonal(fill(0.6, 2)))
+    prob = RepGradSamplingTestDensity(2)
+    obj = RepGradELBO(10)
+    params, re = Optimisers.destructure(q)
+    rng = T(Xoshiro(468))
+    reference_rng = T(Xoshiro(468))
+    state = AdvancedVI.init(rng, obj, ad, q, prob, params, re)
+    T == RepGradUncopyableRNG && (reference_rng = T(copy(rng.rng)))
+    out = DiffResults.DiffResult(0.0, similar(params))
+
+    for _ in 1:2
+        AdvancedVI.estimate_gradient!(rng, obj, ad, out, state, params, re)
+        z = rand(reference_rng, q, 10)
+        @test DiffResults.gradient(out)[1:2] ≈ vec(mean(z; dims=2)) atol = 1e-12 rtol = 0
+        @test DiffResults.value(out) ≈ sum(abs2, z) / 20 - entropy(q) atol = 1e-12 rtol = 0
+    end
+end
